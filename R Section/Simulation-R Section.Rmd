@@ -1,0 +1,498 @@
+---
+title: 'Short Course: R Section'
+author: 'Xin Tu, PhD; Tuo Lin, PhD; Jinyuan Liu, PhD'
+date: <small>`r Sys.Date()`</small>
+output:
+  rmdformats::robobook:
+    thumbnails: no
+    lightbox: true
+    gallery: no
+    highlight: tango
+    use_bookdown: no
+    toc_depth: 2
+    fig_caption: yes
+    code_folding: hide
+    embed_fonts: no
+    keep_md: false
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(remotes)
+#install_github("mercaldo/MMLB", force=TRUE)
+```
+
+```{r packages, message=FALSE, warning=FALSE}
+library(ggplot2)
+library(dplyr)
+library(broom)
+library(splines)
+library(geepack)
+library(MASS)
+library(sandwich) 
+library(lmtest)
+
+theme_set(theme_bw())
+mytheme <- function(...){
+  theme(panel.grid.minor=element_blank(),
+        plot.margin=unit(c(0.5, 0.5, 0.5, 0.5), 'lines'),
+        axis.text=element_text(size=10),
+        axis.title.x=element_text(size=12, vjust=0),
+        axis.title.y=element_text(size=12, vjust=1, angle=90),
+        legend.title=element_text(size=12, face='bold'),
+        legend.text=element_text(size=12),
+        legend.position='top', legend.direction='horizontal', 
+        legend.key=element_blank(),
+        legend.key.width=unit(1.5,"cm"),
+        legend.key.height=unit(0.35,'cm'),
+        strip.text=element_text(size=10))}
+```
+
+# Over Dispersion for Counts
+
+**Recall**: One approach to simulate an overdispersed count response is (1) simulate correlated count
+responses using a generalized linear mixed-effects model (GLMM) with the log link and (2) sum
+the correlated count responses.
+
+For (1), consider simulating 3 correlated count responses uit using the GLMM. 
+
+For (2), we take their summation.
+
+a. Fit a Poisson log-linear regression model and use a Monte Carlo (MC) procedure to evaluate
+the performance of this model
+```{r imps_setup_sim0, message=FALSE}
+set.seed(1)
+MC_run <- function(n, M = 1000){
+  
+  beta0 <- 1; beta1 <- 1
+  sig2x <- 1; sig2b <- 1.2
+  
+  sim_once <- function(n){
+    x <- rnorm(n, mean = 1, sd = sqrt(sig2x)) 
+    b <- rnorm(n, mean = 0, sd = sqrt(sig2b)) 
+    mu <- exp(beta0 + beta1 * x + b)         
+    y  <- rpois(n, mu) + rpois(n, mu) + rpois(n, mu)
+    data.frame(y=y, x=x)
+  }
+  
+  p <- 2
+  beta_hat <- matrix(NA, M, p)
+  Sigma1n_hat <- array(NA, dim=c(p,p,M))
+
+  for(m in 1:M){
+    dat <- sim_once(n)
+    fit <- glm(y ~ x, family = poisson, data = dat)
+    beta_hat[m, ] <- coef(fit)
+    Sigma1n_hat[,, m] <- vcov(fit)
+  }
+
+  Tw <- numeric(M)
+  for(m in 1:M){
+    var_b1 <- Sigma1n_hat[2,2,m]
+    Tw[m] <- ( (beta_hat[m,2] - 1)^2 ) / var_b1
+  }
+  q <- qchisq(0.95, df=1)
+  alpha_hat <- mean(Tw >= q)
+
+  beta_bar <- colMeans(beta_hat)
+  V_asymp <- apply(Sigma1n_hat, c(1,2), mean)
+  V_emp    <- cov(beta_hat)
+
+  data.frame(
+    n = n,
+    B0 = beta_bar[1],
+    B1 = beta_bar[2],
+    alpha = alpha_hat,
+    Asymptotic_Var_beta0 = V_asymp[1,1],
+    Asymptotic_Var_beta1 = V_asymp[2,2],
+    Empirical_Var_beta0 = V_emp[1,1],
+    Empirical_Var_beta1 = V_emp[2,2]
+  )
+}
+
+res <- rbind(MC_run(50), MC_run(500))
+
+print(res)
+```
+
+In both cases $\beta_1$ was recovered almost exactly, and the estimated
+intercepts $\bar{\beta}_0$ were close to the correct marginal intercept
+$\beta_0 + \log 3 + \tfrac{1}{2}\sigma_b^2 \approx 2.7$, indicating that
+the Poisson model captures the marginal mean structure reasonably well.
+
+Under the overdispersed data-generating mechanism, the Poisson log-linear 
+model performed poorly for both sample sizes in the inference. 
+
+The empirical Type~I error rates for testing $H_0:\beta_1=1$ were extremely 
+large for both sample sizes:
+\[
+\hat{\alpha}_{n=50} = 0.885, \qquad 
+\hat{\alpha}_{n=500} = 0.920,
+\]
+far above the nominal level of $0.05$. The Poisson model therefore remains 
+severely anti-conservative even with large $n$.
+
+For $n=50$, the average asymptotic variance estimates were
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.001809,\; 0.000448),
+\quad\text{whereas}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.02284,\; 0.0939),
+\]
+and for $n=500$,
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.000154,\; 0.000032),
+\quad\text{vs.}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.03446,\; 0.01351).
+\]
+
+These discrepancies show that the Poisson assumption $\mathrm{Var}(Y_i\mid X_i)=\mu_i$ 
+grossly underestimates the true variability for all sample sizes. Overall, the 
+Poisson log-linear model performs very poorly under overdispersion, producing 
+biased intercepts, misleading standard errors, and extremely inflated Type~I 
+error rates even as the sample size increases.
+
+
+b. Fit a NB log-linear regression model and use a Monte Carlo (MC) procedure to evaluate
+the performance of this model
+```{r imps_setup_sim1, message=FALSE}
+set.seed(1)
+run_nb <- function(n, M = 1000) {
+  beta0 <- 1; beta1 <- 1
+  sig2x <- 1; sig2b <- 1.2
+  
+  sim_once <- function(n){
+    x <- rnorm(n, mean = 1, sd = sqrt(sig2x)) 
+    b <- rnorm(n, mean = 0,  sd = sqrt(sig2b)) 
+    mu <- exp(beta0 + beta1 * x + b)         
+    y  <- rpois(n, mu) + rpois(n, mu) + rpois(n, mu)
+    data.frame(y=y, x=x)
+  }
+  
+  p <- 2
+  beta_hat    <- matrix(NA, M, p)
+  Sigma1n_hat <- array(NA, dim = c(p,p,M))
+  
+  m <- 1
+  while (m <= M) {
+    dat <- sim_once(n)
+    
+    fit <- try(glm.nb(y ~ x, data = dat,
+                      control = glm.control(maxit = 200)),
+               silent = TRUE)
+    if (inherits(fit, "try-error")) next
+    if (!all(is.finite(coef(fit)))) next
+    
+    V <- try(vcov(fit), silent = TRUE)
+    if (inherits(V, "try-error") || any(!is.finite(V))) next
+    
+    beta_hat[m, ]     <- coef(fit)
+    Sigma1n_hat[,, m] <- V
+    m <- m + 1
+  }
+  
+  Tw <- (beta_hat[,2] - 1)^2 / Sigma1n_hat[2,2,]
+  q  <- qchisq(0.95, df = 1)
+  alpha_hat <- mean(Tw >= q)
+  
+  beta_bar <- colMeans(beta_hat)
+  V_asymp  <- apply(Sigma1n_hat, c(1,2), mean)
+  V_emp    <- cov(beta_hat)
+  
+  list(
+    n = n,
+    B0 = beta_bar[1],
+    B1 = beta_bar[2],
+    alpha = alpha_hat,
+    Asymptotic_Var_beta0 = V_asymp[1,1],
+    Asymptotic_Var_beta1 = V_asymp[2,2],
+    Empirical_Var_beta0  = V_emp[1,1],
+    Empirical_Var_beta1  = V_emp[2,2]
+  )
+}
+
+set.seed(1)
+result_n50  <- run_nb(50)
+result_n500 <- run_nb(500)
+
+df <- rbind(
+  as.data.frame(t(unlist(result_n50))),
+  as.data.frame(t(unlist(result_n500)))
+)
+rownames(df) <- NULL
+df
+```
+For the overdispersed data-generating mechanism, the negative binomial
+(NB) log-linear model substantially improved over the Poisson model, but
+non-negligible size distortion remained. For $n=50$, the Monte Carlo
+average of the estimates was
+\[
+\bar{\boldsymbol{\beta}}_{n=50}
+= (2.6575,\; 1.0037),
+\]
+and for $n=500$,
+\[
+\bar{\boldsymbol{\beta}}_{n=500}
+= (2.6968,\; 0.9992).
+\]
+In both cases $\beta_1$ was recovered almost exactly, and the estimated
+intercepts $\bar{\beta}_0$ were close to the correct marginal intercept
+$\beta_0 + \log 3 + \tfrac{1}{2}\sigma_b^2 \approx 2.7$, indicating that
+the NB model captures the marginal mean structure reasonably well.
+
+The empirical Type~I error rates for testing $H_0:\beta_1=1$ were
+\[
+\hat{\alpha}_{n=50} = 0.160, \qquad
+\hat{\alpha}_{n=500} = 0.189,
+\]
+which are still well above the nominal level $0.05$, but dramatically
+smaller than the extreme inflation observed under the Poisson model.
+Thus the NB model corrects a large portion of the extra-Poisson
+variability, although inference remains anti-conservative.
+
+For $n=50$, the average asymptotic variance estimates were
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.0459,\; 0.0231),
+\quad\text{whereas}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.0861,\; 0.0422),
+\]
+and for $n=500$,
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.00470,\; 0.00232),
+\quad\text{vs.}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.0106,\; 0.00520).
+\]
+In both sample sizes the empirical variances are roughly twice the
+asymptotic ones, but they are of the same order of magnitude and
+exhibit similar relative scale between $\beta_0$ and $\beta_1$,
+suggesting that the NB model provides a much better—though still
+somewhat optimistic—assessment of variability than the Poisson model.
+
+Overall, the NB log-linear model yields nearly unbiased estimates of
+$\beta_1$ and a marginal intercept consistent with the true
+overdispersed mean structure, with substantially improved variance
+estimation and Type~I error control compared to the Poisson model, but
+some residual underestimation of uncertainty and size distortion
+remain.
+
+c. Fit a semiparametric log-linear model with the working variance the same form as the conditional mean and use a MC
+procedure above to evaluate the performance of this model
+```{r imps_setup_sim2, message=FALSE}
+set.seed(1)
+run_semi <- function(n, M = 1000){
+  beta0 <- 1; beta1 <- 1
+  sig2x <- 1; sig2b <- 1.2
+  
+  sim_once <- function(n){
+    x <- rnorm(n, mean = 1, sd = sqrt(sig2x)) 
+    b <- rnorm(n, mean = 0, sd = sqrt(sig2b)) 
+    mu <- exp(beta0 + beta1 * x + b)         
+    u1 <- rpois(n, mu); u2 <- rpois(n, mu); u3 <- rpois(n, mu)
+    y  <- u1 + u2 + u3                       
+    data.frame(y=y, x=x)
+  }
+  
+  p <- 2
+  beta_hat    <- matrix(NA, M, p)
+  Sigma1n_hat <- array(NA, dim = c(p,p,M))
+  
+  set.seed(1)
+  for(m in 1:M){
+    dat <- sim_once(n)
+    fit <- glm(y ~ x, family = poisson, data = dat)
+    Sigma1n_hat[,, m] <- vcovHC(fit, type = "HC3") 
+    beta_hat[m, ]     <- coef(fit)
+  }
+  
+  Tw <- (beta_hat[,2] - 1)^2 / Sigma1n_hat[2,2,]
+  q  <- qchisq(0.95, df = 1)
+  alpha_hat <- mean(Tw >= q)
+  
+  beta_bar <- colMeans(beta_hat)
+  V_asymp  <- apply(Sigma1n_hat, c(1,2), mean)
+  V_emp    <- cov(beta_hat)
+  
+  list(
+    n = n,
+    B0 = beta_bar[1],
+    B1 = beta_bar[2],
+    alpha = alpha_hat,
+    Asymptotic_Var_beta0 = V_asymp[1,1],
+    Asymptotic_Var_beta1 = V_asymp[2,2],
+    Empirical_Var_beta0  = V_emp[1,1],
+    Empirical_Var_beta1  = V_emp[2,2]
+  )
+}
+
+res50  <- run_semi(50)
+res500 <- run_semi(500)
+
+df_semi <- rbind(
+  as.data.frame(t(unlist(res50))),
+  as.data.frame(t(unlist(res500)))
+)
+rownames(df_semi) <- NULL
+df_semi
+```
+Under the overdispersed data-generating mechanism, we also evaluated a 
+\textit{semiparametric log-linear model} of the form
+\[
+Y_i \sim \mathrm{Poisson}(\mu_i), \qquad 
+\log(\mu_i) = \beta_0 + \beta_1 X_i,
+\]
+but with inference based on the HC3 sandwich variance estimator
+(i.e., a semiparametric model with working variance 
+$\mathrm{Var}(Y_i\mid X_i)=\mu_i$ but 
+robust variance estimation). This corresponds to the ``semiparametric log-linear 
+model with working variance $=\mu_i$`` used in the model.
+
+For $n=50$ and $n=500$, the Monte Carlo averages of the parameter estimates were
+\[
+\bar{\beta}_0 = 2.6834,\; 2.7079,
+\qquad
+\bar{\beta}_1 = 0.9743,\; 0.9892,
+\]
+showing that $\beta_1$ is reasonably well estimated and that $\beta_0$ remains 
+close to the correct marginal intercept 
+$\beta_0 + \log 3 + \tfrac12\sigma_b^2 \approx 2.7$.
+
+The empirical Type~I error rates were
+\[
+\hat{\alpha}_{50} = 0.155, 
+\qquad 
+\hat{\alpha}_{500} = 0.128,
+\]
+which are still well above the nominal $0.05$ level, though much smaller than 
+the severely inflated value obtained under the standard Poisson model 
+($\hat{\alpha}=0.924$).
+
+For $n=50$, the average asymptotic variance estimates were
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.3349,\; 0.1154),
+\quad\text{whereas}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.2284,\; 0.0939),
+\]
+and for $n=500$,
+\[
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{asymp})}
+=
+\operatorname{diag}(0.0352,\; 0.0133),
+\quad\text{vs.}\quad
+\frac{1}{n}\hat{\Sigma}_\beta^{(\mathrm{emp})}
+=
+\operatorname{diag}(0.0372,\; 0.00149).
+\]
+
+The asymptotic and empirical variances are fairly close in relative scale,
+especially for $n=500$, indicating that the HC3 semiparametric method provides 
+reasonably calibrated inference. However, the Type~I error rates (0.155 and 
+0.128) remain inflated, reflecting the fact that a working variance assumption 
+of $\mathrm{Var}(Y_i\mid X_i)=\mu_i$ cannot fully correct for the unmodeled latent 
+random effects.
+
+Overall, the semiparametric log-linear model performs substantially better than 
+the naive Poisson model, but not as well as the negative-binomial model: it 
+reduces but does not eliminate the size distortion caused by overdispersion.
+
+# Missing data
+
+The National Institute of Mental Health Schizophrenia Collaborative Study collected data on $n=386$ patients diagnosed with schizophrenia. At each of 4 visits, the severity of the schizophrenia symptoms was measured. The primary question of interest is whether patients on active treatment have better improvement in their symptom severity. The key variables for the analysis are:
+
+- <tt>IMPS79</tt>: Severity of schizophrenia symptoms, ranging from 1 to 7
+- <tt>Drug</tt>: Indicator for active treatment
+- <tt>Week</tt>: Week
+
+Other relevant variables include <tt>Time</tt> (the square root of <tt>Week</tt>) and <tt>R</tt> (an observed-data indicator, i.e., $R_{ij} = 1 - M_{ij}$). The data are provided as part of the <tt>wgeesel</tt> extension package:
+
+```{r imps_setup, message=FALSE}
+setwd("/Users/jinyuanliu/Library/CloudStorage/OneDrive-VUMC/Conference/ICSA_2026/Short Course/R Examples/wgeesel")
+devtools::load_all(".")
+library(wgeesel)
+data(imps)
+
+# Define lag terms
+imps <- imps |>
+  group_by(ID) |>
+  mutate(lag1 = ylag(ID, IMPS79, 1),
+         lag2 = ylag(ID, IMPS79, 2, na=FALSE),
+         lag3 = ylag(ID, IMPS79, 3, na=FALSE),
+         grp = sum(!is.na(IMPS79))) |>
+  ungroup()
+
+head(imps, 12)
+```
+
+First, summarize symptom severity over time by treatment:
+
+```{r imps_means, message=FALSE}
+ggplot(imps, aes(x=Week, y=IMPS79)) +
+  geom_jitter(width=0.2, aes(color=factor(Drug)), alpha=0.4) +
+  geom_smooth(aes(color=factor(Drug)), method='lm', formula = y ~ poly(x, 2), se=FALSE) + 
+  scale_x_continuous(breaks=c(0,1,3,6)) +
+  scale_y_continuous('Severity of schizophrenia') +
+  labs(color='Treatment') +
+  mytheme()
+```
+
+Next, plot average longitudinal trajectories for groups defined by their drop-out time (*a la* a pattern-mixture model), stratified by treatment:
+
+```{r imps_miss, message=FALSE}
+ggplot(imps, aes(x=Week, y=IMPS79)) +
+  facet_wrap(~ Drug) +
+  geom_smooth(method='lm', formula = y ~ poly(x, 2), se=T, color='black') + 
+  stat_summary(fun = mean, aes(color=factor(grp)), geom='line') + # compute the mean IMPS79 at each week for each dropout group grp
+  scale_x_continuous(breaks=c(0,1,3,6)) +
+  scale_y_continuous('Severity of schizophrenia') +
+  scale_color_manual('Drop-out time', values=2:4, 
+                     labels=c('Week 1', 'Week 3', 'Week 6')) +
+  mytheme()
+```
+
+Within each treatment group, subjects who drop out earlier tend to exhibit systematically different (typically worse) longitudinal trajectories of schizophrenia severity compared to those who remain in the study longer, suggesting that dropout may be informative.
+
+Finally, use <tt>wgee</tt> to fit weighted generalized estimating equations with weights equal to the inverse probability of being observed, which are estimated from a logistic regression model with:
+
+\begin{equation*}
+\mathrm{logit}(\mathrm{P}[R_{ij}=1 \mid R_{ij-1}=1]) = \theta_0 + \theta_1 t_{ij} + \theta_2 d_i + \theta_3 Y_{ij-1} + \theta_4 Y_{ij-2}[j>2] + \theta_5 Y_{ij-3}[j>3]
+\end{equation*}
+
+The syntax for <tt>wgee</tt> is similar to that for <tt>geeglm</tt>; the argument <tt>mismodel</tt> is a formula for the missingness (really, observation) model; see <tt>?wgee</tt> for details.
+
+```{r imps_wgee, message=FALSE}
+m1 <- wgee(IMPS79 ~ Drug*Time, data=imps, id=imps$ID, family='gaussian', corstr='exchangeable', 
+           mismodel = R ~ Time + Drug + lag1 + lag2 + lag3) # transition (Markov-type) model for the missingness process
+summary(m1)
+summary(m1$mis_fit)
+
+summary(geeglm(IMPS79 ~ Drug*Time, data=imps, id=ID, corstr='exchangeable'))
+```
+
+Both the weighted and unweighted models indicate that the reduction in severity over time is greater for the treatment group. 
+
+
+# End matter
+
+This file was created from:
+```{r session_info, echo=FALSE}
+print(sessionInfo(), locale = FALSE)
+```
